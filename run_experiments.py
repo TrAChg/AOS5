@@ -1,10 +1,9 @@
-"""Run all AOS5 Part B experiments and generate CSV, JSON, and publication-grade figures."""
+"""AOS5 Part B — Run required experiments, export clean CSV tables, and generate the 2 required plots."""
 
 from __future__ import annotations
 
 import argparse
 import csv
-import json
 from pathlib import Path
 
 import matplotlib
@@ -21,101 +20,113 @@ from cutting_stock import (
 NAVY = "#162B4D"
 TEAL = "#0F766E"
 RED = "#B91C1C"
-AMBER = "#B45309"
 SLATE = "#475569"
 
 
 def format_pattern(pat: list[int], widths: list[int]) -> str:
-    parts = [f"{cnt}x{w}" for cnt, w in zip(pat, widths) if cnt > 0]
-    return " + ".join(parts)
+    return " + ".join(f"{cnt}x{w}" for cnt, w in zip(pat, widths) if cnt > 0)
 
 
-def run_detailed_instances(out_dir: Path, fig_dir: Path) -> dict:
+def run_part1_experiments(out_dir: Path, fig_dir: Path) -> None:
+    """Part B (Experiments): 3 instances (#1 hand-checkable n=4, #2 n=12, #3 n=25)."""
     instances = [
-        ("worked_example", 100, [45, 36, 31, 14], [97, 610, 395, 211]),
-        ("medium_12", *generate_random_instance(n=12, W=500, w_min=50, w_max=250, d_min=5, d_max=40, seed=101)),
-        ("large_25", *generate_random_instance(n=25, W=1000, w_min=100, w_max=500, d_min=5, d_max=50, seed=202)),
+        (1, 100, [45, 36, 31, 14], [97, 610, 395, 211]),
+        (2, *generate_random_instance(n=12, W=500, w_min=50, w_max=250, d_min=5, d_max=40, seed=101)),
+        (3, *generate_random_instance(n=25, W=1000, w_min=100, w_max=500, d_min=5, d_max=50, seed=202)),
     ]
-    detailed: dict = {}
-    for name, W, widths, demands in instances:
+
+    cutting_plan_rows: list[list] = []
+    plot_data: list[tuple[int, int, int, list[int], list[float], float, float]] = []
+
+    for idx, W, widths, demands in instances:
         cg = solve_column_generation(W, widths, demands)
         k_lp = sum(w * d for w, d in zip(widths, demands)) / float(W)
-        cutting_plan = [
-            {
-                "pattern_idx": idx + 1,
-                "rolls": cnt,
-                "pattern": format_pattern(cg.patterns[idx], widths),
-                "used_width": sum(a * w for a, w in zip(cg.patterns[idx], widths)),
-                "waste": W - sum(a * w for a, w in zip(cg.patterns[idx], widths)),
-            }
-            for idx, cnt in enumerate(cg.ip_solution)
-            if cnt > 0
-        ]
-        detailed[name] = {
-            "W": W,
-            "n": len(widths),
-            "widths": widths,
-            "demands": demands,
-            "kantorovich_lp_bound": round(k_lp, 4),
-            "cg_lp_bound": round(cg.lp_bound, 4),
-            "cg_ip_obj": int(cg.ip_obj),
-            "cg_rounded_obj": int(cg.rounded_obj),
-            "gap_to_lp_pct": round(cg.gap_to_lp_pct, 4),
-            "optimal_certified": cg.optimal_certified,
-            "num_iterations": cg.num_iterations,
-            "num_patterns": cg.num_patterns,
-            "runtime_sec": round(cg.runtime_sec, 5),
-            "iterations": [
-                {
-                    "iter": it.iteration,
-                    "lp_obj": round(it.lp_obj, 4),
-                    "min_rc": round(it.min_reduced_cost, 6),
-                    "num_patterns": it.num_patterns,
-                    "new_pattern": format_pattern(it.new_pattern, widths) if it.new_pattern else None,
-                }
-                for it in cg.iterations
-            ],
-            "cutting_plan": cutting_plan,
-        }
+
+        # Per-iteration CSV (LP objective, most negative reduced cost, # patterns, duals)
+        iter_csv = out_dir / f"instance{idx}_iterations.csv"
+        with iter_csv.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if idx == 1:
+                writer.writerow([
+                    "Iteration", "Num_Patterns", "LP_Objective",
+                    "Most_Neg_Reduced_Cost", "Duals_pi_1_to_4", "Best_New_Pattern",
+                ])
+                for it in cg.iterations:
+                    duals_str = "(" + ", ".join(f"{d:.3f}" for d in it.duals) + ")"
+                    pat_str = format_pattern(it.new_pattern, widths) if it.new_pattern else "none (stop)"
+                    writer.writerow([
+                        it.iteration, it.num_patterns, f"{it.lp_obj:.2f}",
+                        f"{it.min_reduced_cost:.4f}", duals_str, pat_str,
+                    ])
+            else:
+                writer.writerow([
+                    "Iteration", "Num_Patterns", "LP_Objective",
+                    "Most_Neg_Reduced_Cost", "Best_New_Pattern",
+                ])
+                for it in cg.iterations:
+                    pat_str = format_pattern(it.new_pattern, widths) if it.new_pattern else "none (stop)"
+                    writer.writerow([
+                        it.iteration, it.num_patterns, f"{it.lp_obj:.4f}",
+                        f"{it.min_reduced_cost:.6f}", pat_str,
+                    ])
+
+        # Cutting plan rows (which patterns are used and how many times)
+        for p_idx, rolls in enumerate(cg.ip_solution):
+            if rolls > 0:
+                used = sum(a * w for a, w in zip(cg.patterns[p_idx], widths))
+                cutting_plan_rows.append([
+                    f"#{idx}", W, len(widths), f"{cg.lp_bound:.2f}",
+                    int(cg.ip_obj), int(cg.rounded_obj), f"{cg.gap_to_lp_pct:.2f}%",
+                    f"p{p_idx + 1}", rolls, format_pattern(cg.patterns[p_idx], widths),
+                    used, W - used,
+                ])
+
+        plot_data.append((
+            idx, len(widths), W,
+            [it.iteration for it in cg.iterations],
+            [it.lp_obj for it in cg.iterations],
+            cg.lp_bound, k_lp,
+        ))
         print(
-            f"[Detailed] {name:15s} | n={len(widths):2d} | K-LP={k_lp:7.2f} | "
-            f"CG-LP={cg.lp_bound:7.2f} | CG-IP={int(cg.ip_obj):4d} | Round={cg.rounded_obj:4d} | "
-            f"iters={cg.num_iterations:2d} | pats={cg.num_patterns:2d} | t={cg.runtime_sec:.4f}s"
+            f"[Instance #{idx}] n={len(widths):2d}, W={W:4d} | LP={cg.lp_bound:6.2f} | "
+            f"CG-IP={int(cg.ip_obj):3d} | Round={cg.rounded_obj:3d} | "
+            f"Gap={cg.gap_to_lp_pct:.2f}% | Iters={cg.num_iterations:2d} | Pats={cg.num_patterns:2d}"
         )
 
-    # Figure 1: LP objective convergence for Medium-12 and Large-25
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0), dpi=180)
-    for ax, key, title in [
-        (axes[0], "medium_12", "Medium Instance (n = 12, W = 500)"),
-        (axes[1], "large_25", "Large Instance (n = 25, W = 1000)"),
-    ]:
-        d = detailed[key]
-        xs = [row["iter"] for row in d["iterations"]]
-        ys = [row["lp_obj"] for row in d["iterations"]]
-        ax.plot(xs, ys, color=TEAL, linewidth=2.2, marker="o", markersize=3.5, label="RMP LP objective")
-        ax.axhline(d["cg_ip_obj"], color=NAVY, linestyle="--", linewidth=1.3, label=f"CG IP = {d['cg_ip_obj']}")
-        ax.axhline(
-            d["kantorovich_lp_bound"],
-            color=RED,
-            linestyle=":",
-            linewidth=1.4,
-            label=f"Kantorovich LP = {d['kantorovich_lp_bound']:.1f}",
-        )
-        ax.set_title(title, fontsize=10.5, fontweight="bold", color=NAVY)
-        ax.set_xlabel("Column Generation Iteration", fontsize=9.5, color=SLATE)
-        ax.set_ylabel("Objective Value (Rolls)", fontsize=9.5, color=SLATE)
-        ax.grid(True, linestyle="--", alpha=0.35)
-        ax.legend(fontsize=8.2, frameon=True)
+    # Save explicit cutting plans CSV
+    cp_csv = out_dir / "cutting_plans.csv"
+    with cp_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "Instance", "W", "n", "LP_Bound", "CG_IP", "Rounding", "Gap_Pct",
+            "Pattern_ID", "Rolls_Used", "Pattern_Content", "Used_Width", "Waste_Per_Roll",
+        ])
+        writer.writerows(cutting_plan_rows)
+
+    # Plot 1 (Required): LP objective over the iterations for Instances #1, #2, #3
+    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.6), dpi=220)
+    fig.patch.set_facecolor("white")
+    for ax, (idx, n, W, xs, ys, cg_lp, k_lp) in zip(axes, plot_data):
+        ax.plot(xs, ys, color=NAVY, marker="o", markersize=(5 if len(xs) <= 15 else 2.5), linewidth=2.0, label="RMP LP")
+        ax.axhline(cg_lp, color=TEAL, linestyle="--", linewidth=1.3, label=f"CG-LP = {cg_lp:.2f}")
+        ax.axhline(k_lp, color=RED, linestyle=":", linewidth=1.3, label=f"K-LP = {k_lp:.2f}")
+        ax.set_title(f"Instance #{idx} (n = {n}, W = {W})", fontsize=10, fontweight="bold", color=NAVY, pad=7)
+        ax.set_xlabel("Iteration", fontsize=9, color=SLATE)
+        if ax is axes[0]:
+            ax.set_ylabel("LP objective (rolls)", fontsize=9, color=SLATE)
+        ax.grid(True, alpha=0.25, color="#94A3B8")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
+        ax.tick_params(labelsize=8, colors=SLATE)
+        ax.legend(fontsize=7.5, frameon=True, facecolor="white", edgecolor="#E2E8F0", loc="upper right")
 
-    plt.tight_layout()
-    fig.savefig(fig_dir / "fig1_cg_convergence.png", bbox_inches="tight")
+    plt.tight_layout(pad=1.2)
+    fig.savefig(fig_dir / "fig1_cg_convergence.png", dpi=220, facecolor="white")
     plt.close(fig)
-    return detailed
 
 
-def run_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> list[dict]:
+def run_part2_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> None:
+    """Part B (Compact ILP and scalability): n in {10, 20, 40, 80}, 3 random instances per size."""
     sizes = [10, 20, 40, 80]
     rows: list[dict] = []
 
@@ -123,17 +134,14 @@ def run_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> list[dic
         for rep in range(1, 4):
             seed = 1000 * n + rep
             W, widths, demands = generate_random_instance(
-                n=n, W=1000, w_min=100, w_max=500, d_min=1, d_max=50, seed=seed
+                n=n, W=1000, w_min=100, w_max=500, d_min=1, d_max=50, seed=seed,
             )
             cg = solve_column_generation(W, widths, demands, ip_time_limit=time_limit)
             kant = solve_kantorovich_compact(W, widths, demands, time_limit=time_limit)
 
             row = {
                 "n": n,
-                "instance": rep,
-                "seed": seed,
-                "W": W,
-                "K_ffd": kant.num_rolls_upper,
+                "instance": f"#{rep}",
                 "kant_vars": kant.num_vars,
                 "kant_constrs": kant.num_constraints,
                 "kant_lp": round(kant.lp_relaxation, 2),
@@ -141,22 +149,18 @@ def run_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> list[dic
                 "kant_lb": None if kant.best_lower_bound is None else round(kant.best_lower_bound, 2),
                 "kant_gap_pct": None if kant.gap_pct is None else round(kant.gap_pct, 2),
                 "kant_time_sec": round(kant.runtime_sec, 4),
-                "kant_opt": kant.solved_to_optimality,
                 "cg_lp": round(cg.lp_bound, 2),
                 "cg_patterns": cg.num_patterns,
-                "cg_iters": cg.num_iterations,
                 "cg_ip": int(cg.ip_obj),
                 "cg_rounded": int(cg.rounded_obj),
                 "cg_gap_lp_pct": round(cg.gap_to_lp_pct, 3),
-                "cg_opt_cert": cg.optimal_certified,
                 "cg_time_sec": round(cg.runtime_sec, 4),
-                "time_limit_sec": time_limit,
             }
             rows.append(row)
             print(
-                f"[Scale] n={n:2d} #{rep} | K-vars={kant.num_vars:6d} K-LP={kant.lp_relaxation:6.2f} "
-                f"K-best={str(row['kant_best']):>6s} K-gap={str(row['kant_gap_pct']):>6s}% K-t={kant.runtime_sec:6.2f}s "
-                f"| CG-LP={cg.lp_bound:6.2f} CG-IP={int(cg.ip_obj):4d} pats={cg.num_patterns:3d} CG-t={cg.runtime_sec:.4f}s"
+                f"[Scale] n={n:2d} #{rep} | K-vars={kant.num_vars:5d} K-LP={kant.lp_relaxation:6.2f} "
+                f"K-best={str(row['kant_best']):>5s} K-t={kant.runtime_sec:5.2f}s | "
+                f"CG-LP={cg.lp_bound:6.2f} CG-IP={int(cg.ip_obj):3d} Pats={cg.num_patterns:3d} CG-t={cg.runtime_sec:.3f}s"
             )
 
     csv_path = out_dir / "scalability_results.csv"
@@ -165,8 +169,8 @@ def run_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> list[dic
         writer.writeheader()
         writer.writerows(rows)
 
-    # Figure 2: Log-scale runtime comparison
-    fig, ax = plt.subplots(figsize=(6.8, 4.2), dpi=180)
+    # Plot 2 (Required): Runtime of both methods against n (log scale)
+    fig, ax = plt.subplots(figsize=(6.8, 4.2), dpi=200)
     k_means, k_mins, k_maxs = [], [], []
     c_means, c_mins, c_maxs = [], [], []
     for n in sizes:
@@ -194,35 +198,10 @@ def run_scalability(out_dir: Path, fig_dir: Path, time_limit: float) -> list[dic
     fig.savefig(fig_dir / "fig2_scalability_runtime.png", bbox_inches="tight")
     plt.close(fig)
 
-    # Figure 3: LP Relaxation Strength Comparison (Kantorovich LP vs CG LP vs CG IP)
-    fig, ax = plt.subplots(figsize=(6.8, 4.0), dpi=180)
-    x = np.arange(len(sizes))
-    w_bar = 0.25
-    k_lp_avg = [np.mean([r["kant_lp"] for r in rows if r["n"] == n]) for n in sizes]
-    c_lp_avg = [np.mean([r["cg_lp"] for r in rows if r["n"] == n]) for n in sizes]
-    c_ip_avg = [np.mean([r["cg_ip"] for r in rows if r["n"] == n]) for n in sizes]
-
-    ax.bar(x - w_bar, k_lp_avg, width=w_bar, color=RED, alpha=0.85, label="Kantorovich LP (Σ wᵢdᵢ / W)")
-    ax.bar(x, c_lp_avg, width=w_bar, color=TEAL, alpha=0.90, label="Column Generation LP Bound")
-    ax.bar(x + w_bar, c_ip_avg, width=w_bar, color=NAVY, alpha=0.90, label="Column Generation Integer Solution")
-    ax.set_xticks(x)
-    ax.set_xticklabels([f"n = {n}" for n in sizes], fontsize=9.5, fontweight="bold")
-    ax.set_ylabel("Average Rolls (3 instances/size)", fontsize=9.5, color=NAVY, fontweight="bold")
-    ax.set_title("LP Relaxation Tightness: Why Column Generation Dominates", fontsize=11, fontweight="bold", color=NAVY)
-    ax.grid(True, axis="y", linestyle="--", alpha=0.35)
-    ax.legend(fontsize=8.3, frameon=True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    plt.tight_layout()
-    fig.savefig(fig_dir / "fig3_lp_bounds_comparison.png", bbox_inches="tight")
-    plt.close(fig)
-
-    return rows
-
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run AOS5 Part B experiments.")
-    parser.add_argument("--time-limit", type=float, default=20.0, help="Solver time limit per run in seconds.")
+    parser = argparse.ArgumentParser(description="Run AOS5 Part B required experiments.")
+    parser.add_argument("--time-limit", type=float, default=600.0, help="Solver time limit per run in seconds (10 min).")
     args = parser.parse_args()
 
     out_dir = Path(__file__).resolve().parent / "results"
@@ -230,12 +209,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    detailed = run_detailed_instances(out_dir, fig_dir)
-    scalability = run_scalability(out_dir, fig_dir, time_limit=args.time_limit)
-
-    summary = {"detailed": detailed, "scalability": scalability}
-    (out_dir / "results_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"\nSaved all results to {out_dir} and figures to {fig_dir}.")
+    run_part1_experiments(out_dir, fig_dir)
+    run_part2_scalability(out_dir, fig_dir, time_limit=args.time_limit)
+    print(f"\nDone. Clean CSV results saved to {out_dir} and plots saved to {fig_dir}.")
 
 
 if __name__ == "__main__":

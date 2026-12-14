@@ -1,8 +1,3 @@
-"""AOS5 Part B: Cutting Stock Problem — Gilmore-Gomory Column Generation vs. Kantorovich Compact ILP.
-
-Clean, self-contained implementation using SciPy's HiGHS LP/MILP solver and exact
-unbounded integer knapsack dynamic programming for the pricing subproblem.
-"""
 
 from __future__ import annotations
 
